@@ -14,6 +14,19 @@ func NewServerEventPublisher(
 	return &ServerEventPublisher{hub: hub}
 }
 
+func (p *ServerEventPublisher) PublishServerMemberRoleUpdated(
+	serverID int64,
+	member server.ServerMember,
+) {
+	p.hub.RefreshRolePermissions(serverID)
+	p.publishMemberChanged(
+		EventServerMemberRoleUpdated,
+		serverID,
+		member,
+		false,
+	)
+}
+
 func (p *ServerEventPublisher) PublishServerMemberJoined(
 	serverID int64,
 	member server.ServerMember,
@@ -22,17 +35,7 @@ func (p *ServerEventPublisher) PublishServerMemberJoined(
 		EventServerMemberJoined,
 		serverID,
 		member,
-	)
-}
-
-func (p *ServerEventPublisher) PublishServerMemberRoleUpdated(
-	serverID int64,
-	member server.ServerMember,
-) {
-	p.publishMemberChanged(
-		EventServerMemberRoleUpdated,
-		serverID,
-		member,
+		true,
 	)
 }
 
@@ -40,8 +43,11 @@ func (p *ServerEventPublisher) publishMemberChanged(
 	eventType EventType,
 	serverID int64,
 	member server.ServerMember,
+	refreshChannelAccess bool,
 ) {
-	p.hub.RefreshChannelAccess(serverID)
+	if refreshChannelAccess {
+		p.hub.RefreshChannelAccess(serverID)
+	}
 	p.hub.PublishToServer(
 		serverID,
 		OutgoingEvent{

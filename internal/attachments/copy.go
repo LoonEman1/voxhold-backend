@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"os"
 	"voxhold-backend/internal/community"
 	"voxhold-backend/internal/storagebudget"
 )
@@ -24,8 +25,17 @@ func (s *Service) Copy(ctx context.Context, uid int64, sourceID, kind string, de
 	if !allowed() {
 		return "", community.ErrForbidden
 	}
-	storagebudget.Mu.Lock()
-	defer storagebudget.Mu.Unlock()
+	if !s.acquireUserUpload(uid) {
+		return "", fmt.Errorf("copy attachment: uploads busy")
+	}
+	defer s.releaseUserUpload(uid)
+	select {
+	case s.uploads <- struct{}{}:
+		defer func() { <-s.uploads }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+
 	var existing string
 	err := s.db.QueryRowContext(ctx, `SELECT id FROM attachments WHERE id=? AND owner_user_id=? AND COALESCE(channel_id,0)=? AND COALESCE(conversation_id,0)=? AND deleted_at IS NULL`, id, uid, channelDestination(kind, destination), conversationDestination(kind, destination)).Scan(&existing)
 	if err == nil {
@@ -44,6 +54,37 @@ func (s *Service) Copy(ctx context.Context, uid int64, sourceID, kind string, de
 	if err != nil {
 		return "", err
 	}
+
+	temp := randomID() + ".part"
+	source, err := s.root.Open(sourceID)
+	if err != nil {
+		return "", err
+	}
+	target, err := s.root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		_ = source.Close()
+		return "", err
+	}
+	defer s.root.Remove(temp)
+	written, copyErr := io.Copy(target, io.LimitReader(source, size+1))
+	closeErr := target.Close()
+	_ = source.Close()
+	if copyErr != nil || closeErr != nil || written != size {
+		return "", fmt.Errorf("copy attachment: incomplete content")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	storagebudget.Mu.Lock()
+	defer storagebudget.Mu.Unlock()
+
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM attachments WHERE id=? AND owner_user_id=? AND COALESCE(channel_id,0)=? AND COALESCE(conversation_id,0)=? AND deleted_at IS NULL`, id, uid, channelDestination(kind, destination), conversationDestination(kind, destination)).Scan(&existing)
+	if err == nil {
+		return existing, nil
+	}
+	if err != sql.ErrNoRows {
+		return "", err
+	}
 	state, err := storagebudget.Get(ctx, s.db, s.directory)
 	if err != nil {
 		return "", err
@@ -56,22 +97,7 @@ func (s *Service) Copy(ctx context.Context, uid int64, sourceID, kind string, de
 	if size > budget.Quota-budget.Used || size > state.Capacity-used {
 		return "", storagebudget.ErrBudget
 	}
-	source, err := s.root.Open(sourceID)
-	if err != nil {
-		return "", err
-	}
-	defer source.Close()
-	target, err := s.root.Create(id + ".part")
-	if err != nil {
-		return "", err
-	}
-	written, copyErr := io.Copy(target, io.LimitReader(source, size+1))
-	closeErr := target.Close()
-	if copyErr != nil || closeErr != nil || written != size {
-		_ = s.root.Remove(id + ".part")
-		return "", fmt.Errorf("copy attachment: incomplete content")
-	}
-	if err = s.root.Rename(id+".part", id); err != nil {
+	if err = s.root.Rename(temp, id); err != nil {
 		return "", err
 	}
 	var cid, conv any

@@ -1,6 +1,9 @@
 package realtime
 
-import "voxhold-backend/internal/voice"
+import (
+	"voxhold-backend/internal/safego"
+	"voxhold-backend/internal/voice"
+)
 
 var _ voice.SignalSink = (*VoiceSignalSink)(nil)
 
@@ -117,7 +120,10 @@ func (h *Hub) SendToConnection(
 		return true
 	}
 
-	h.Unregister(client)
+	// Never close a PeerConnection synchronously from Pion's OnICECandidate goroutine.
+	safego.Go("realtime/disconnectOverflow", func() {
+		h.Disconnect(client)
+	})
 	return false
 }
 

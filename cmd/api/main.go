@@ -296,7 +296,9 @@ func main() {
 		realtimeHub,
 		serverEventPublisher,
 	)
-	serverHandler := serverhttp.NewHandler(serverService).WithPasswordVerifier(accountService.VerifyPassword)
+	serverHandler := serverhttp.NewHandler(serverService).
+		WithPasswordVerifier(accountService.VerifyPassword).
+		WithLoginProtector(antiAbuseGuard)
 
 	channelRepository := channelSqlite.NewRepository(db)
 	channelService := channelDomain.NewService(

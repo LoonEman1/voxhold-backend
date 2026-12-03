@@ -88,6 +88,21 @@ func newSessionKey(token string) [sha256.Size]byte {
 	)
 }
 
+func (c *Client) sessionKeySnapshot() [sha256.Size]byte {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.sessionKey
+}
+
+func (c *Client) swapSessionKey(token string) ([sha256.Size]byte, [sha256.Size]byte) {
+	next := newSessionKey(token)
+	c.stateMu.Lock()
+	previous := c.sessionKey
+	c.sessionKey = next
+	c.stateMu.Unlock()
+	return previous, next
+}
+
 func (c *Client) UserID() int64 {
 	return c.userID
 }

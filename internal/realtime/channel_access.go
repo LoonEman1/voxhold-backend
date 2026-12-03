@@ -57,9 +57,11 @@ func (h *Hub) RefreshChannelAccess(serverID int64) {
 	retained := h.voice.retainedClients(serverID)
 	failed := h.reloadChannelAccess(append(slices.Clone(clients), retained...))
 	for _, client := range retained {
+		unlock := h.mediaTransitions.Lock(client.UserID())
 		if current, ok := h.voice.current(client); ok && !client.canAccessChannel(current.ChannelID) {
 			h.leaveVoice(client)
 		}
+		unlock()
 	}
 	for _, client := range clients {
 		if failed[client.UserID()] {

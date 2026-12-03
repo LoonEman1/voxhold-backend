@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
@@ -53,8 +54,9 @@ func TestRelayTrackRemapsColorSpaceExtensionPerViewer(t *testing.T) {
 		},
 		"hdr", "stream", rendition,
 	)
-	first := &captureTrackWriter{}
-	second := &captureTrackWriter{}
+	defer track.Close()
+	first := &captureTrackWriter{written: make(chan struct{}, 1)}
+	second := &captureTrackWriter{written: make(chan struct{}, 1)}
 	for _, context := range []*testTrackLocalContext{
 		newTestTrackLocalContext("first", 100, 120, 3, first),
 		newTestTrackLocalContext("second", 200, 121, 7, second),
@@ -72,9 +74,11 @@ func TestRelayTrackRemapsColorSpaceExtensionPerViewer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertRemappedColorExtension(t, first.header, 100, 120, 3)
-	assertRemappedColorExtension(t, second.header, 200, 121, 7)
-	if first.header.GetExtension(13) != nil || second.header.GetExtension(13) != nil {
+	firstHeader := first.waitHeader(t)
+	secondHeader := second.waitHeader(t)
+	assertRemappedColorExtension(t, firstHeader, 100, 120, 3)
+	assertRemappedColorExtension(t, secondHeader, 200, 121, 7)
+	if firstHeader.GetExtension(13) != nil || secondHeader.GetExtension(13) != nil {
 		t.Fatal("publisher extension ID leaked to a viewer")
 	}
 }
@@ -96,13 +100,31 @@ func assertRemappedColorExtension(
 }
 
 type captureTrackWriter struct {
-	header rtp.Header
+	header  rtp.Header
+	written chan struct{}
 }
 
 func (w *captureTrackWriter) WriteRTP(header *rtp.Header, _ []byte) (int, error) {
 	w.header = *header
 	w.header.Extensions = append([]rtp.Extension(nil), header.Extensions...)
+	if w.written != nil {
+		select {
+		case w.written <- struct{}{}:
+		default:
+		}
+	}
 	return 1, nil
+}
+
+func (w *captureTrackWriter) waitHeader(t *testing.T) rtp.Header {
+	t.Helper()
+	select {
+	case <-w.written:
+		return w.header
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for relayed RTP packet")
+		return rtp.Header{}
+	}
 }
 
 func (*captureTrackWriter) Write(value []byte) (int, error) { return len(value), nil }

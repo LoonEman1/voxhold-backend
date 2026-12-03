@@ -255,6 +255,11 @@ func openServerTestDB(t *testing.T) *sql.DB {
 		status TEXT NOT NULL DEFAULT 'pending',
 		error TEXT NOT NULL DEFAULT ''
 	);
+	CREATE TABLE conversation_call_members (
+		conversation_id INTEGER NOT NULL,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		PRIMARY KEY (conversation_id, user_id)
+	);
 
 	INSERT INTO users (username) VALUES ('owner');
 	INSERT INTO instance_settings (id, instance_id)

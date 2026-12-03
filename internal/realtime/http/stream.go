@@ -70,6 +70,15 @@ func (h *Handler) startStream(
 				"failed to start stream media session",
 			)
 		}
+		select {
+		case <-client.Done():
+			h.hub.LeaveStream(client, "signaling closed")
+			if closer, ok := h.streamMedia.(interface{ Leave(string) }); ok {
+				closer.Leave(client.ConnectionID())
+			}
+			return nil
+		default:
+		}
 	}
 
 	return queueEvent(
@@ -146,6 +155,15 @@ func (h *Handler) watchStream(
 				realtime.ErrorInternal,
 				"failed to start stream viewer session",
 			)
+		}
+		select {
+		case <-client.Done():
+			h.hub.LeaveStream(client, "signaling closed")
+			if closer, ok := h.streamMedia.(interface{ Leave(string) }); ok {
+				closer.Leave(client.ConnectionID())
+			}
+			return nil
+		default:
 		}
 	}
 
