@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"voxhold-backend/internal/safego"
+
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/webrtc/v4"
@@ -415,7 +417,7 @@ func (m *Manager) leave(connectionID string, expected *session) bool {
 	value.close()
 
 	if trackRemoved && !roomEmpty {
-		voiceRoom.synchronizeSessions()
+		safego.Go("voice/synchronizeSessions", voiceRoom.synchronizeSessions)
 	}
 	return true
 }
@@ -467,14 +469,19 @@ func (m *Manager) failSession(
 // Stats returns aggregate resource counts without SDP or connection identifiers.
 func (m *Manager) Stats() map[string]int {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	senders := 0
+	rooms := len(m.rooms)
+	sessions := make([]*session, 0, len(m.sessions))
 	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.RUnlock()
+	senders := 0
+	for _, s := range sessions {
 		for _, sender := range s.peer.GetSenders() {
 			if sender.Track() != nil {
 				senders++
 			}
 		}
 	}
-	return map[string]int{"rooms": len(m.rooms), "peers": len(m.sessions), "senders": senders}
+	return map[string]int{"rooms": rooms, "peers": len(sessions), "senders": senders}
 }

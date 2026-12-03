@@ -11,11 +11,13 @@ const ProtocolVersion = 6
 type EventType string
 
 const (
-	EventAuthenticate EventType = "auth"
-	EventReady        EventType = "ready"
-	EventError        EventType = "error"
-	EventPing         EventType = "ping"
-	EventPong         EventType = "pong"
+	EventAuthenticate  EventType = "auth"
+	EventAuthRefresh   EventType = "auth.refresh"
+	EventAuthRefreshed EventType = "auth.refreshed"
+	EventReady         EventType = "ready"
+	EventError         EventType = "error"
+	EventPing          EventType = "ping"
+	EventPong          EventType = "pong"
 
 	EventChannelSubscribe    EventType = "channel.subscribe"
 	EventChannelSubscribed   EventType = "channel.subscribed"

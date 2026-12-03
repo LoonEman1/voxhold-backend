@@ -31,12 +31,15 @@ type session struct {
 	serverID     int64
 	channelID    int64
 
-	selfMute     atomic.Bool
-	selfDeaf     atomic.Bool
-	closed       atomic.Bool
-	audioBitrate *audioBitrateLimiter
-	videoBitrate *audioBitrateLimiter
-	lastKeyframe atomic.Int64
+	selfMute        atomic.Bool
+	selfDeaf        atomic.Bool
+	closed          atomic.Bool
+	audioBitrate    *audioBitrateLimiter
+	videoBitrate    *audioBitrateLimiter
+	keyframeMu      sync.Mutex
+	lastKeyframeAt  time.Time
+	keyframePending bool
+	keyframeTimer   *time.Timer
 
 	negotiationMu      sync.Mutex
 	offerStarted       time.Time
@@ -205,11 +208,11 @@ func (s *session) forwardAudio(
 		return
 	}
 
-	s.room.synchronizeSessions()
+	safego.Go("voice/synchronizeSessions", s.room.synchronizeSessions)
 
 	defer func() {
-		if s.room.removeTrack(trackID, s.connectionID) {
-			s.room.synchronizeSessions()
+		if s.room.removeTrack(trackID, s.connectionID, local) {
+			safego.Go("voice/synchronizeSessions", s.room.synchronizeSessions)
 		}
 	}()
 
@@ -303,9 +306,15 @@ func (s *session) synchronizeTracks(forceOffer bool) error {
 		}
 
 		changed = true
-		safego.Go("voice/drainRTCP", func() {
-			drainMediaRTCP(sender, track.requestKeyframe)
-		})
+		if track.requestKeyframe != nil {
+			safego.Go("voice/drainRTCP", func() {
+				drainMediaRTCP(sender, track.requestKeyframe)
+			})
+		} else {
+			safego.Go("voice/drainRTCP", func() {
+				drainRTCP(sender)
+			})
+		}
 	}
 
 	if !changed && !forceOffer && !s.negotiationPending && !s.iceRestartPending {
@@ -349,12 +358,48 @@ func (s *session) createOfferLocked(restartICE bool) (string, error) {
 }
 
 func (s *session) sendOffer(sdp string) {
+	sdp = withVideoBandwidth(sdp, 4000)
 	if !s.manager.sink.SendOffer(
 		s.connectionID,
 		sdp,
 	) {
 		s.scheduleFail("WebRTC signaling connection was lost")
 	}
+}
+
+func withVideoBandwidth(sdp string, kbps int) string {
+	if kbps <= 0 || sdp == "" {
+		return sdp
+	}
+	eol := "\r\n"
+	if !strings.Contains(sdp, eol) {
+		eol = "\n"
+	}
+	lines := strings.Split(sdp, eol)
+	result := make([]string, 0, len(lines)+4)
+	bandwidth := "b=AS:" + strconv.Itoa(kbps)
+	inVideo := false
+	inserted := false
+	for index, line := range lines {
+		if strings.HasPrefix(line, "m=") {
+			inVideo = strings.HasPrefix(line, "m=video ")
+			inserted = false
+			result = append(result, line)
+			continue
+		}
+		if inVideo {
+			if strings.HasPrefix(line, "b=") {
+				continue
+			}
+			last := index == len(lines)-1 && line == ""
+			if !inserted && (last || (!strings.HasPrefix(line, "i=") && !strings.HasPrefix(line, "c="))) {
+				result = append(result, bandwidth)
+				inserted = true
+			}
+		}
+		result = append(result, line)
+	}
+	return strings.Join(result, eol)
 }
 
 func (s *session) acceptAnswer(sdp string) error {
@@ -395,9 +440,7 @@ func (s *session) acceptAnswer(sdp string) error {
 	}
 
 	for _, candidate := range candidates {
-		if err := s.addICECandidate(candidate); err != nil {
-			return err
-		}
+		_ = s.addICECandidate(candidate)
 	}
 
 	if pending || restartPending {
@@ -426,8 +469,10 @@ func (s *session) addICECandidate(
 		return ErrSessionNotFound
 	}
 
-	if s.peer.RemoteDescription() == nil ||
-		s.peer.SignalingState() != webrtc.SignalingStateStable {
+	remote := s.peer.RemoteDescription()
+	if remote == nil ||
+		(s.peer.SignalingState() != webrtc.SignalingStateStable &&
+			!candidateMatchesRemoteDescription(remote.SDP, candidate.UsernameFragment)) {
 		if len(s.pendingCandidates) >= MaxPendingICECandidates {
 			return ErrTooManyICECandidates
 		}
@@ -439,7 +484,7 @@ func (s *session) addICECandidate(
 		return nil
 	}
 	if !candidateMatchesRemoteDescription(
-		s.peer.RemoteDescription().SDP,
+		remote.SDP,
 		candidate.UsernameFragment,
 	) {
 		return nil
@@ -486,7 +531,24 @@ func (s *session) close() {
 		s.closed.Store(true)
 		s.handshake.Stop()
 		s.recovery.Stop()
+		s.keyframeMu.Lock()
+		if s.keyframeTimer != nil {
+			s.keyframeTimer.Stop()
+			s.keyframeTimer = nil
+		}
+		s.keyframePending = false
+		s.keyframeMu.Unlock()
 		_ = s.peer.Close()
+	})
+}
+
+func (s *session) notifyRecovery(recovering bool) {
+	if s.onRecovery == nil {
+		return
+	}
+	fn := s.onRecovery
+	safego.Go("voice/onRecovery", func() {
+		fn(recovering)
 	})
 }
 
@@ -502,21 +564,20 @@ func (s *session) handleConnectionState(
 	case webrtc.PeerConnectionStateConnected:
 		s.handshake.Stop()
 		s.recovery.Stop()
-		if s.onRecovery != nil {
-			s.onRecovery(false)
+		s.notifyRecovery(false)
+		for _, track := range s.room.trackSnapshot() {
+			if track.ownerConnectionID != s.connectionID && track.requestKeyframe != nil {
+				track.requestKeyframe()
+			}
 		}
 
 	case webrtc.PeerConnectionStateDisconnected:
 		s.startRecovery(false)
-		if s.onRecovery != nil {
-			s.onRecovery(true)
-		}
+		s.notifyRecovery(true)
 
 	case webrtc.PeerConnectionStateFailed:
 		s.startRecovery(true)
-		if s.onRecovery != nil {
-			s.onRecovery(true)
-		}
+		s.notifyRecovery(true)
 
 	case webrtc.PeerConnectionStateClosed:
 		if !s.closed.Load() {
@@ -553,6 +614,25 @@ func (s *session) restartICE() error {
 	if s.closed.Load() {
 		s.negotiationMu.Unlock()
 		return ErrSessionNotFound
+	}
+	if s.peer.SignalingState() == webrtc.SignalingStateHaveLocalOffer &&
+		!s.offerStarted.IsZero() &&
+		time.Since(s.offerStarted) >= 3*time.Second {
+		if pending := s.peer.PendingLocalDescription(); pending != nil && pending.SDP != "" {
+			if err := s.peer.SetLocalDescription(webrtc.SessionDescription{
+				Type: webrtc.SDPTypeRollback,
+				SDP:  pending.SDP,
+			}); err != nil {
+				// Pion v4 does not permit SDPTypeRollback from HaveLocalOffer;
+				// re-transmit the pending local offer so lost offers/answers recover.
+				sdp := pending.SDP
+				s.offerStarted = time.Now()
+				s.handshake.Offer()
+				s.negotiationMu.Unlock()
+				s.sendOffer(sdp)
+				return nil
+			}
+		}
 	}
 	if s.peer.SignalingState() != webrtc.SignalingStateStable {
 		s.iceRestartPending = true
@@ -609,21 +689,50 @@ func (s *session) forwardVideo(remote *webrtc.TrackRemote) {
 		s.scheduleFail("failed to create webcam track")
 		return
 	}
-	request := func() {
-		now := time.Now().UnixMilli()
-		previous := s.lastKeyframe.Load()
-		if s.closed.Load() || now-previous < 500 || !s.lastKeyframe.CompareAndSwap(previous, now) {
+	ssrc := uint32(remote.SSRC())
+	writePLI := func() {
+		if s.closed.Load() {
 			return
 		}
-		_ = s.peer.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(remote.SSRC())}})
+		_ = s.peer.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}})
+	}
+	request := func() {
+		if s.closed.Load() {
+			return
+		}
+		const interval = 500 * time.Millisecond
+		s.keyframeMu.Lock()
+		if wait := interval - time.Since(s.lastKeyframeAt); wait > 0 {
+			if !s.keyframePending {
+				s.keyframePending = true
+				s.keyframeTimer = time.AfterFunc(wait, func() {
+					safego.Run("voice/flushWebcamPLI", func() {
+						s.keyframeMu.Lock()
+						if !s.keyframePending || s.closed.Load() {
+							s.keyframeMu.Unlock()
+							return
+						}
+						s.keyframePending = false
+						s.lastKeyframeAt = time.Now()
+						s.keyframeMu.Unlock()
+						writePLI()
+					})
+				})
+			}
+			s.keyframeMu.Unlock()
+			return
+		}
+		s.lastKeyframeAt = time.Now()
+		s.keyframeMu.Unlock()
+		writePLI()
 	}
 	if !s.room.addTrack(roomTrack{ownerConnectionID: s.connectionID, track: local, requestKeyframe: request}) {
 		return
 	}
-	s.room.synchronizeSessions()
+	safego.Go("voice/synchronizeSessions", s.room.synchronizeSessions)
 	defer func() {
-		if s.room.removeTrack(trackID, s.connectionID) {
-			s.room.synchronizeSessions()
+		if s.room.removeTrack(trackID, s.connectionID, local) {
+			safego.Go("voice/synchronizeSessions", s.room.synchronizeSessions)
 		}
 	}()
 	buffer := make([]byte, 1500)
@@ -638,8 +747,8 @@ func (s *session) forwardVideo(remote *webrtc.TrackRemote) {
 			continue
 		}
 		if !s.videoBitrate.allow(len(packet.Payload)) {
-			s.scheduleFail("webcam bitrate limit exceeded")
-			return
+			// Cap webcam bursts by dropping excess frames instead of terminating voice audio.
+			continue
 		}
 		packet.Extension = false
 		packet.Extensions = nil

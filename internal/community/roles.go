@@ -236,7 +236,13 @@ func (s *Service) roleGrants(r *http.Request, userID int64) (any, error) {
 		return nil, ErrInvalid
 	}
 	serverID, cid := path(r, "serverID"), path(r, "channelID")
-	tx, err := storage.BeginWrite(r.Context(), s.db)
+	var tx *sql.Tx
+	var err error
+	if r.Method == "GET" {
+		tx, err = s.db.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
+	} else {
+		tx, err = storage.BeginWrite(r.Context(), s.db)
+	}
 	if err != nil {
 		return nil, err
 	}

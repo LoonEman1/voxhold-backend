@@ -150,6 +150,9 @@ func (s *Service) DeleteAccount(
 		userID,
 		serverID,
 	)
+	if revoker, ok := s.accessRevoker.(interface{ RevokeUser(int64, string) }); ok {
+		revoker.RevokeUser(userID, "account deleted")
+	}
 
 	return nil
 }
@@ -269,6 +272,9 @@ func (s *Service) BanMember(
 		targetUserID,
 		serverID,
 	)
+	if revoker, ok := s.accessRevoker.(interface{ RevokeUser(int64, string) }); ok {
+		revoker.RevokeUser(targetUserID, "account banned")
+	}
 
 	return nil
 }
@@ -290,6 +296,9 @@ func (s *Service) BanMemberWithReason(ctx context.Context, serverID, requesterUs
 		return fmt.Errorf("ban instance member: %w", err)
 	}
 	s.accessRevoker.RevokeUserFromServer(targetUserID, serverID)
+	if revoker, ok := s.accessRevoker.(interface{ RevokeUser(int64, string) }); ok {
+		revoker.RevokeUser(targetUserID, "account banned")
+	}
 	return nil
 }
 

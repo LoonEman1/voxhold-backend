@@ -152,16 +152,19 @@ func (r *InviteRegistrationRepository) RegisterWithInvite(
 	}
 
 	const createSessionQuery = `
-	INSERT INTO sessions (user_id, token_hash, expires_at)
-	VALUES (?, ?, ?)
+	INSERT INTO sessions (user_id, token_hash, expires_at, user_agent, client_ip)
+	VALUES (?, ?, ?, ?, ?)
 	`
 
+	meta := account.ClientMetaFromContext(ctx)
 	if _, err := tx.ExecContext(
 		ctx,
 		createSessionQuery,
 		user.ID,
 		sessionTokenHash,
 		sessionExpiresAt,
+		meta.UserAgent,
+		meta.IP,
 	); err != nil {
 		return account.UserInfo{}, 0, server.ServerMember{}, fmt.Errorf(
 			"create invited user session: %w",

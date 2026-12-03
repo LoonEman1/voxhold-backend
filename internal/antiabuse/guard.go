@@ -26,11 +26,12 @@ type limiterEntry struct {
 }
 
 type limiterStore struct {
-	mu         sync.Mutex
-	entries    map[string]*limiterEntry
-	ttl        time.Duration
-	maxEntries int
-	operations uint64
+	mu          sync.Mutex
+	entries     map[string]*limiterEntry
+	ttl         time.Duration
+	maxEntries  int
+	operations  uint64
+	lastCleanup time.Time
 }
 
 type failureEntry struct {
@@ -40,8 +41,9 @@ type failureEntry struct {
 }
 
 type Guard struct {
-	config   Config
-	limiters limiterStore
+	config        Config
+	limiters      limiterStore
+	tokenLimiters limiterStore
 
 	failuresMu sync.Mutex
 	failures   map[string]failureEntry
@@ -55,6 +57,11 @@ func New(config Config) *Guard {
 	return &Guard{
 		config: config,
 		limiters: limiterStore{
+			entries:    make(map[string]*limiterEntry),
+			ttl:        config.EntryTTL,
+			maxEntries: config.MaxRateEntries,
+		},
+		tokenLimiters: limiterStore{
 			entries:    make(map[string]*limiterEntry),
 			ttl:        config.EntryTTL,
 			maxEntries: config.MaxRateEntries,
@@ -88,19 +95,20 @@ func (g *Guard) ProtectHTTP(next http.Handler) http.Handler {
 			return
 		}
 
-		// Authenticated clients are limited per session token so users behind one
-		// NAT do not share a budget; the token is only a key here (not validated),
-		// so the outer per-IP bucket stays, scaled by IPMultiplier.
+		// Authenticated clients are limited per session token in an isolated store
+		// so fake tokens cannot evict IP buckets or alter the unauthenticated IP budget.
+		ipKey := "http:ip:anon:" + rateIP
 		ipMultiplier := 1
 		if tokenKey := bearerKey(r); tokenKey != "" {
+			ipKey = "http:ip:auth:" + rateIP
 			ipMultiplier = max(1, g.config.IPMultiplier)
-			if !g.limiters.allow("http:token:"+tokenKey, rate.Limit(g.config.HTTPRequestsPerSecond), g.config.HTTPBurst) {
+			if !g.tokenLimiters.allow("http:token:"+tokenKey, rate.Limit(g.config.HTTPRequestsPerSecond), g.config.HTTPBurst) {
 				writeRateLimitError(w, time.Second)
 				return
 			}
 		}
 		if !g.limiters.allow(
-			"http:all:"+rateIP,
+			ipKey,
 			rate.Limit(g.config.HTTPRequestsPerSecond*ipMultiplier),
 			g.config.HTTPBurst*ipMultiplier,
 		) {
@@ -394,8 +402,10 @@ func (s *limiterStore) allow(
 	defer s.mu.Unlock()
 
 	s.operations++
-	if s.operations%256 == 0 || len(s.entries) >= s.maxEntries {
+	if (s.operations%256 == 0 || len(s.entries) >= s.maxEntries) &&
+		(s.lastCleanup.IsZero() || now.Sub(s.lastCleanup) >= time.Minute) {
 		s.cleanupLocked(now)
+		s.lastCleanup = now
 	}
 
 	entry, ok := s.entries[key]

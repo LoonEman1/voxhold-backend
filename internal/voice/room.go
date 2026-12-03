@@ -93,8 +93,12 @@ func (r *room) addTrack(value roomTrack) bool {
 		return false
 	}
 
-	for _, track := range r.tracks {
+	for existingID, track := range r.tracks {
 		if track.ownerConnectionID == value.ownerConnectionID && track.track.Kind() == value.track.Kind() {
+			if value.track.Kind() == webrtc.RTPCodecTypeVideo {
+				delete(r.tracks, existingID)
+				break
+			}
 			return false
 		}
 	}
@@ -106,12 +110,13 @@ func (r *room) addTrack(value roomTrack) bool {
 func (r *room) removeTrack(
 	trackID string,
 	ownerConnectionID string,
+	expected *webrtc.TrackLocalStaticRTP,
 ) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	track, exists := r.tracks[trackID]
-	if !exists || track.ownerConnectionID != ownerConnectionID {
+	if !exists || track.ownerConnectionID != ownerConnectionID || (expected != nil && track.track != expected) {
 		return false
 	}
 

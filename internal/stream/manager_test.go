@@ -79,7 +79,7 @@ func TestStreamSessionRestartsICEAfterFailure(t *testing.T) {
 		RetryDelay:  time.Second,
 		MaxAttempts: 2,
 	})
-	value.handleConnectionState(webrtc.PeerConnectionStateFailed)
+	value.startRecovery(true)
 
 	var restartedOffer string
 	deadline := time.Now().Add(time.Second)

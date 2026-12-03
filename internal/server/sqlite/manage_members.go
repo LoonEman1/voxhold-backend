@@ -237,6 +237,9 @@ func (r *Repository) BanMemberWithReason(
 	DELETE FROM sessions
 	WHERE user_id = ?;
 
+	DELETE FROM conversation_call_members
+	WHERE user_id = ?;
+
 	DELETE FROM server_invites
 	WHERE inviter_user_id = ?
 	   OR invitee_user_id = ?;
@@ -251,6 +254,7 @@ func (r *Repository) BanMemberWithReason(
 	if _, err := tx.ExecContext(
 		ctx,
 		revokeQuery,
+		targetUserID,
 		targetUserID,
 		targetUserID,
 		targetUserID,
