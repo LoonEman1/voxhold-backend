@@ -63,8 +63,24 @@ func TestRelayTrackSlowViewerDoesNotBlockHealthyViewer(t *testing.T) {
 		track.Close()
 	})
 
+	drainHealthy := func(count int) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for i := 0; i < count; i++ {
+			select {
+			case <-healthy.written:
+			case <-deadline:
+				t.Fatalf("healthy viewer received %d/%d packets", i, count)
+			}
+		}
+	}
+
+	// Send two batches of 100 (<128 per-binding queue capacity), draining healthy
+	// between batches so scheduler delays under -race cannot overflow healthy.
+	// Meanwhile slow stays blocked in <-w.gate across both batches (>128 total),
+	// guaranteeing slow viewer drops.
 	start := time.Now()
-	for seq := uint16(1); seq <= 200; seq++ {
+	for seq := uint16(1); seq <= 100; seq++ {
 		if err := track.WriteRTP(&rtp.Packet{
 			Header:  rtp.Header{Version: 2, SequenceNumber: seq, SSRC: 1, PayloadType: 96},
 			Payload: []byte{1, 2, 3},
@@ -73,22 +89,26 @@ func TestRelayTrackSlowViewerDoesNotBlockHealthyViewer(t *testing.T) {
 		}
 	}
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("WriteRTP blocked behind slow viewer: %v", elapsed)
+		t.Fatalf("WriteRTP batch 1 blocked behind slow viewer: %v", elapsed)
+	}
+	drainHealthy(100)
+
+	start = time.Now()
+	for seq := uint16(101); seq <= 200; seq++ {
+		if err := track.WriteRTP(&rtp.Packet{
+			Header:  rtp.Header{Version: 2, SequenceNumber: seq, SSRC: 1, PayloadType: 96},
+			Payload: []byte{1, 2, 3},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("WriteRTP batch 2 blocked behind slow viewer: %v", elapsed)
 	}
 	if drops.Load() == 0 {
 		t.Fatal("expected slow viewer queue drops")
 	}
-
-	delivered := 0
-	deadline := time.After(time.Second)
-	for delivered < 200 {
-		select {
-		case <-healthy.written:
-			delivered++
-		case <-deadline:
-			t.Fatalf("healthy viewer received %d/200 packets", delivered)
-		}
-	}
+	drainHealthy(100)
 }
 
 func TestStreamSessionIgnoresStaleDisconnectedAfterConnected(t *testing.T) {

@@ -1,3 +1,37 @@
+# Voxhold Backend 2.7.3
+
+Патч производительности медиа-ретрансляции, стабильности соединений,
+безопасности и обновления зависимостей. Сначала обновите бэкенд до 2.7.3,
+затем фронтенд 2.7.3. Новых миграций нет, последняя миграция — **000042**.
+
+- **Производительность стримов и голоса**: lock-free снапшот биндингов
+  (`atomic.Pointer`), асинхронные writer-горутины на каждого зрителя (медленный
+  зритель больше не тормозит здоровых), пул RTP/NACK-буферов (`sync.Pool`),
+  предвычисленный color-space extension и zero-alloc чтение RTCP
+  аудио-отправителей.
+- **Стабильность при плохой сети и утечки**: обновление токена сессии в живом
+  WebSocket (`auth.refresh` / `auth.refreshed`), коалесцирование событий состояния
+  голоса/стримов, фильтрация устаревших ICE-кандидатов, повторная отправка
+  застрявшего ICE-restart offer и исправление утечки `drainViewerRTCP` при
+  закрытии трека.
+- **Безопасность и надёжность**: разделение rate-limit корзин для
+  анонимных/авторизованных и токен-запросов, проверка доступа к каналу в
+  `e2ee.ChannelPolicy` и `slowmode`, немедленный отзыв WS-сессий и удаление из
+  звонков при бане/удалении аккаунта, лимит отложенных сообщений (100/пользователь),
+  атомарное копирование вложений во временный `.part` вне блокировки.
+- **Зависимости**: обновлены Go-модули (`pion/webrtc/v4` до **4.2.29**,
+  `pion/ice/v4` до **4.4.10**, `pion/interceptor` до **0.1.53**,
+  `golang.org/x/net` до **0.63.0**, `modernc.org/sqlite` до **1.64.0** и
+  связанные пакеты).
+
+English: lock-free per-viewer async stream fan-out with RTP buffer pooling,
+in-place WebSocket token refresh (`auth.refresh`), improved ICE recovery and
+goroutine leak fixes (`relayTrack.Unbind`), rate-limit/IDOR hardening, and
+updated Go dependencies (`pion/webrtc v4.2.29`, `sqlite v1.64.0`). No new
+migrations.
+
+[Бэкенд-ПР #120](https://github.com/LoonEman1/voxhold-backend/pull/120)
+
 # Voxhold Backend 2.7.2
 
 Патч диагностики голосовой связи и трансляций. Сначала обновите бэкенд
