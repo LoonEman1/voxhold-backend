@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -28,11 +29,29 @@ import (
 
 const (
 	authenticationTimeout = 5 * time.Second
-	writeTimeout          = 3 * time.Second
+	writeTimeout          = 10 * time.Second
+	pingTimeout           = 10 * time.Second
 	pingInterval          = 30 * time.Second
 	// Large-room Opus answers exceed 40 KiB before ICE candidates and JSON escaping.
 	maxIncomingEventSize = 128 * 1024
 )
+
+type sessionTokenRef struct {
+	mu    sync.RWMutex
+	token string
+}
+
+func (r *sessionTokenRef) get() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.token
+}
+
+func (r *sessionTokenRef) set(token string) {
+	r.mu.Lock()
+	r.token = token
+	r.mu.Unlock()
+}
 
 type Authenticator interface {
 	Authenticate(
@@ -526,6 +545,7 @@ func (h *Handler) serveConnection(
 	ctx, cancel := context.WithCancel(parentContext)
 	defer cancel()
 
+	tokenRef := &sessionTokenRef{token: sessionToken}
 	readErrors := make(chan error, 1)
 	writeErrors := make(chan error, 1)
 
@@ -534,10 +554,11 @@ func (h *Handler) serveConnection(
 	// cleanup instead of hanging forever.
 	safego.GuardedGo("realtime/readLoop",
 		func() {
-			readErrors <- h.readLoop(
+			readErrors <- h.readLoopWithToken(
 				ctx,
 				connection,
 				client,
+				tokenRef,
 			)
 		},
 		func() {
@@ -549,11 +570,14 @@ func (h *Handler) serveConnection(
 
 	safego.GuardedGo("realtime/writeLoop",
 		func() {
-			writeErrors <- h.writeLoop(
+			pingTicker := time.NewTicker(pingInterval)
+			defer pingTicker.Stop()
+			writeErrors <- h.writeLoopWithTokenPings(
 				ctx,
 				connection,
 				client,
-				sessionToken,
+				tokenRef,
+				pingTicker.C,
 			)
 		},
 		func() {
@@ -613,6 +637,15 @@ func (h *Handler) readLoop(
 	connection *websocket.Conn,
 	client *realtime.Client,
 ) error {
+	return h.readLoopWithToken(ctx, connection, client, nil)
+}
+
+func (h *Handler) readLoopWithToken(
+	ctx context.Context,
+	connection *websocket.Conn,
+	client *realtime.Client,
+	tokenRef *sessionTokenRef,
+) error {
 	allowEvent := func() bool { return true }
 	if h.protector != nil {
 		allowEvent = h.protector.NewWebSocketEventLimiter()
@@ -655,6 +688,13 @@ func (h *Handler) readLoop(
 			return errors.New("E2EE recipient rate limit exceeded")
 		}
 
+		if event.Type == realtime.EventAuthRefresh {
+			if err := h.refreshSessionToken(ctx, client, event, tokenRef); err != nil {
+				return err
+			}
+			continue
+		}
+
 		if err := h.handleIncomingEvent(
 			ctx,
 			client,
@@ -677,6 +717,10 @@ func (h *Handler) writeLoop(
 }
 
 func (h *Handler) writeLoopWithPings(ctx context.Context, connection *websocket.Conn, client *realtime.Client, sessionToken string, pings <-chan time.Time) error {
+	return h.writeLoopWithTokenPings(ctx, connection, client, &sessionTokenRef{token: sessionToken}, pings)
+}
+
+func (h *Handler) writeLoopWithTokenPings(ctx context.Context, connection *websocket.Conn, client *realtime.Client, tokenRef *sessionTokenRef, pings <-chan time.Time) error {
 	authFailures := 0
 	defer func() {
 		stats := client.QueueStats()
@@ -728,7 +772,7 @@ func (h *Handler) writeLoopWithPings(ctx context.Context, connection *websocket.
 
 		case <-pings:
 			authContext, cancel := context.WithTimeout(ctx, writeTimeout)
-			authenticatedUserID, err := h.authenticator.Authenticate(authContext, sessionToken)
+			authenticatedUserID, err := h.authenticator.Authenticate(authContext, tokenRef.get())
 			cancel()
 			if errors.Is(err, account.ErrUnauthorized) || (err == nil && authenticatedUserID != client.UserID()) {
 				client.CloseWithReason("session expired or revoked")
@@ -748,7 +792,7 @@ func (h *Handler) writeLoopWithPings(ctx context.Context, connection *websocket.
 				authFailures = 0
 			}
 			// An authentication timeout must not consume the transport ping budget.
-			pingContext, cancel := context.WithTimeout(ctx, writeTimeout)
+			pingContext, cancel := context.WithTimeout(ctx, pingTimeout)
 			err = connection.Ping(pingContext)
 			cancel()
 			if err != nil {
@@ -756,6 +800,37 @@ func (h *Handler) writeLoopWithPings(ctx context.Context, connection *websocket.
 			}
 		}
 	}
+}
+
+func (h *Handler) refreshSessionToken(
+	ctx context.Context,
+	client *realtime.Client,
+	event realtime.IncomingEvent,
+	tokenRef *sessionTokenRef,
+) error {
+	var data realtime.AuthenticateData
+	if err := json.Unmarshal(event.Data, &data); err != nil || strings.TrimSpace(data.Token) == "" {
+		return queueError(client, event.RequestID, realtime.ErrorInvalidPayload, "session token is required")
+	}
+	if h.authenticator == nil {
+		return queueError(client, event.RequestID, realtime.ErrorInternal, "authentication unavailable")
+	}
+	authContext, cancel := context.WithTimeout(ctx, authenticationTimeout)
+	userID, err := h.authenticator.Authenticate(authContext, data.Token)
+	cancel()
+	if errors.Is(err, account.ErrUnauthorized) || (err == nil && userID != client.UserID()) {
+		return queueError(client, event.RequestID, realtime.ErrorUnauthorized, "invalid or expired session")
+	}
+	if err != nil {
+		return queueError(client, event.RequestID, realtime.ErrorInternal, "authentication check failed")
+	}
+	if tokenRef != nil {
+		tokenRef.set(data.Token)
+	}
+	if h.hub != nil {
+		h.hub.UpdateClientSessionToken(client, data.Token)
+	}
+	return queueEvent(client, realtime.OutgoingEvent{RequestID: event.RequestID, Type: realtime.EventAuthRefreshed})
 }
 
 func (h *Handler) handleIncomingEvent(

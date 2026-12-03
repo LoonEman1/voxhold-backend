@@ -7,12 +7,31 @@ func (h *Hub) SetRolePermissionLoader(loader func(int64, int64) (int, error)) {
 
 // Permission revocation also applies to media already running.
 func (h *Hub) RefreshRolePermissions(serverID int64) {
-	h.channelAccessMu.Lock()
-	clients := append(h.clientsForServer(serverID), h.voice.retainedClients(serverID)...)
-	for _, client := range clients {
-		unlock := h.mediaTransitions.Lock(client.UserID())
-		if h.rolePermissions != nil {
-			bits, err := h.rolePermissions(serverID, client.UserID())
+	if h.rolePermissions != nil {
+		snapshot := append(h.clientsForServer(serverID), h.voice.retainedClients(serverID)...)
+		userBits := make(map[int64]int)
+		userErr := make(map[int64]error)
+		for _, client := range snapshot {
+			uid := client.UserID()
+			if _, seen := userBits[uid]; seen {
+				continue
+			}
+			bits, err := h.rolePermissions(serverID, uid)
+			userBits[uid] = bits
+			userErr[uid] = err
+		}
+		h.channelAccessMu.Lock()
+		clients := append(h.clientsForServer(serverID), h.voice.retainedClients(serverID)...)
+		for _, client := range clients {
+			uid := client.UserID()
+			bits, seen := userBits[uid]
+			err := userErr[uid]
+			if !seen {
+				bits, err = h.rolePermissions(serverID, uid)
+				userBits[uid] = bits
+				userErr[uid] = err
+			}
+			unlock := h.mediaTransitions.Lock(uid)
 			if err != nil || bits&4 == 0 {
 				if current, ok := h.voice.current(client); ok && current.ServerID == serverID {
 					h.leaveVoiceForServer(client, serverID)
@@ -23,9 +42,9 @@ func (h *Hub) RefreshRolePermissions(serverID int64) {
 					h.leaveStream(client, "stream permission was revoked")
 				}
 			}
+			unlock()
 		}
-		unlock()
+		h.channelAccessMu.Unlock()
 	}
-	h.channelAccessMu.Unlock()
 	h.RefreshChannelAccess(serverID)
 }

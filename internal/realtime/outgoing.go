@@ -56,6 +56,15 @@ func (c *Client) PopOutgoing() (OutgoingEvent, bool) {
 
 func (c *Client) enqueueLocked(event OutgoingEvent) bool {
 	if strings.HasPrefix(string(event.Type), "voice.") || strings.HasPrefix(string(event.Type), "stream.") {
+		if key := priorityReplacementKey(event); key != "" {
+			for index, queued := range c.priority {
+				if priorityReplacementKey(queued) == key {
+					c.priority[index] = event
+					c.queueCoalesced++
+					return true
+				}
+			}
+		}
 		if len(c.priority) == outgoingBufferSize {
 			return false
 		}
@@ -161,6 +170,23 @@ func (c *Client) compactChannel(channelID int64) bool {
 		c.queueResyncs++
 	}
 	return inserted
+}
+
+func priorityReplacementKey(event OutgoingEvent) string {
+	if event.RequestID != "" {
+		return ""
+	}
+	switch value := event.Data.(type) {
+	case VoiceParticipantData:
+		if event.Type == EventVoiceStateUpdated && value.ConnectionID != "" {
+			return "voice-state/" + value.ConnectionID
+		}
+	case StreamData:
+		if event.Type == EventStreamUpdated && value.PublisherConnectionID != "" {
+			return "stream-updated/" + value.PublisherConnectionID
+		}
+	}
+	return ""
 }
 
 func replacementKey(event OutgoingEvent) string {

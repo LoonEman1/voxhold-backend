@@ -11,7 +11,7 @@ import (
 func (r *Repository) GetSlowmode(ctx context.Context, serverID, channelID, userID int64) (int, error) {
 	var seconds int
 	err := r.db.QueryRowContext(ctx, `SELECT c.slowmode_seconds FROM channels c
- JOIN server_members m ON m.server_id=c.server_id AND m.user_id=? WHERE c.id=? AND c.server_id=?`, userID, channelID, serverID).Scan(&seconds)
+ JOIN channel_accessible_members a ON a.channel_id=c.id AND a.server_id=c.server_id AND a.user_id=? WHERE c.id=? AND c.server_id=?`, userID, channelID, serverID).Scan(&seconds)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, channel.ErrNotFound
 	}

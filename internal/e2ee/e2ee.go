@@ -177,7 +177,7 @@ func (r *Repository) ChannelRequired(ctx context.Context, channelID int64) (bool
 // ChannelPolicy reads the policy of a voice channel visible to a server member.
 func (r *Repository) ChannelPolicy(ctx context.Context, serverID, channelID, userID int64) (bool, error) {
 	var required bool
-	err := r.db.QueryRowContext(ctx, `SELECT c.e2ee_required FROM channels c JOIN server_members m ON m.server_id=c.server_id AND m.user_id=?
+	err := r.db.QueryRowContext(ctx, `SELECT c.e2ee_required FROM channels c JOIN channel_accessible_members a ON a.channel_id=c.id AND a.server_id=c.server_id AND a.user_id=?
  WHERE c.id=? AND c.server_id=? AND c.kind='voice'`, userID, channelID, serverID).Scan(&required)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrNotFound

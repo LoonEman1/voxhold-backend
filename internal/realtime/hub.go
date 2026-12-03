@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 	"voxhold-backend/internal/keylock"
+	"voxhold-backend/internal/safego"
 )
 
 type room struct {
@@ -227,10 +228,11 @@ func (h *Hub) Register(client *Client) bool {
 	}
 	userClients[client] = struct{}{}
 
-	sessionClients := h.clientsBySession[client.sessionKey]
+	sessionKey := client.sessionKeySnapshot()
+	sessionClients := h.clientsBySession[sessionKey]
 	if sessionClients == nil {
 		sessionClients = make(map[*Client]struct{})
-		h.clientsBySession[client.sessionKey] = sessionClients
+		h.clientsBySession[sessionKey] = sessionClients
 	}
 	sessionClients[client] = struct{}{}
 	h.clientsMu.Unlock()
@@ -341,10 +343,11 @@ func (h *Hub) unregister(client *Client, voiceGrace time.Duration) {
 		delete(h.clientsByUser, client.userID)
 	}
 
-	sessionClients := h.clientsBySession[client.sessionKey]
+	sessionKey := client.sessionKeySnapshot()
+	sessionClients := h.clientsBySession[sessionKey]
 	delete(sessionClients, client)
 	if len(sessionClients) == 0 {
-		delete(h.clientsBySession, client.sessionKey)
+		delete(h.clientsBySession, sessionKey)
 	}
 	h.clientsMu.Unlock()
 
@@ -362,6 +365,62 @@ func (h *Hub) unregister(client *Client, voiceGrace time.Duration) {
 	}
 
 	h.unregisterPresence(client)
+}
+
+func (h *Hub) UpdateClientSessionToken(client *Client, token string) {
+	if client == nil || token == "" {
+		return
+	}
+	previous, next := client.swapSessionKey(token)
+	if previous == next {
+		return
+	}
+	h.clientsMu.Lock()
+	defer h.clientsMu.Unlock()
+	if _, registered := h.clients[client]; !registered {
+		return
+	}
+	if oldSet := h.clientsBySession[previous]; oldSet != nil {
+		delete(oldSet, client)
+		if len(oldSet) == 0 {
+			delete(h.clientsBySession, previous)
+		}
+	}
+	nextSet := h.clientsBySession[next]
+	if nextSet == nil {
+		nextSet = make(map[*Client]struct{})
+		h.clientsBySession[next] = nextSet
+	}
+	nextSet[client] = struct{}{}
+}
+
+// RevokeUser immediately closes all active WebSocket and retained voice sessions for userID.
+func (h *Hub) RevokeUser(userID int64, reason string) {
+	if userID <= 0 {
+		return
+	}
+	if reason == "" {
+		reason = "session expired or revoked"
+	}
+	h.clientsMu.RLock()
+	clients := clientSetSnapshot(h.clientsByUser[userID])
+	retained := h.voice.retainedClients(0)
+	for _, client := range retained {
+		if client.UserID() == userID {
+			clients = append(clients, client)
+		}
+	}
+	h.clientsMu.RUnlock()
+
+	for _, client := range clients {
+		client.CloseWithReason(reason)
+		h.Unregister(client)
+		unlock := h.mediaTransitions.Lock(client.UserID())
+		if h.voice.isRetained(client) {
+			h.leaveVoice(client)
+		}
+		unlock()
+	}
 }
 
 func (h *Hub) RevokeSession(token string) {
@@ -385,7 +444,7 @@ func (h *Hub) revokeSessionKey(key [sha256.Size]byte) {
 		h.clientsBySession[key],
 	)
 	for _, client := range h.voice.retainedClients(0) {
-		if client.sessionKey == key {
+		if client.sessionKeySnapshot() == key {
 			clients = append(clients, client)
 		}
 	}
@@ -814,8 +873,12 @@ func (h *Hub) broadcastToClients(
 		deliveredCount++
 	}
 
-	for _, client := range failed {
-		h.Unregister(client)
+	if len(failed) > 0 {
+		safego.Go("realtime/disconnectFailedClients", func() {
+			for _, client := range failed {
+				h.Disconnect(client)
+			}
+		})
 	}
 	return deliveredCount
 }

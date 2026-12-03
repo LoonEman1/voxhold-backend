@@ -164,6 +164,14 @@ func (s *Service) schedule(r *http.Request, uid int64) (any, error) {
 	if err = activeActor(r.Context(), tx, uid); err != nil {
 		return nil, err
 	}
+	const maxPendingScheduledPerUser = 100
+	var pendingCount int
+	if err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM scheduled_messages WHERE user_id=? AND status='pending'`, uid).Scan(&pendingCount); err != nil {
+		return nil, err
+	}
+	if pendingCount >= maxPendingScheduledPerUser {
+		return nil, ErrInvalid
+	}
 	if err = validateScheduleAttachments(r.Context(), tx, uid, &v); err != nil {
 		return nil, err
 	}
@@ -209,6 +217,14 @@ func (s *Service) reschedule(r *http.Request, uid int64) (any, error) {
 	defer tx.Rollback()
 	if err = activeActor(r.Context(), tx, uid); err != nil {
 		return nil, err
+	}
+	const maxPendingScheduledPerUser = 100
+	var pendingCount int
+	if err = tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM scheduled_messages WHERE user_id=? AND status='pending'`, uid).Scan(&pendingCount); err != nil {
+		return nil, err
+	}
+	if pendingCount >= maxPendingScheduledPerUser {
+		return nil, ErrInvalid
 	}
 	if err = validateScheduleAttachments(r.Context(), tx, uid, &v); err != nil {
 		return nil, err

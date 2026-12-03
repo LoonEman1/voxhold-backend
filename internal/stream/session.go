@@ -28,24 +28,138 @@ var (
 	streamRecoveryExhaustedTotal atomic.Uint64
 )
 
+type pooledRTP struct {
+	header  rtp.Header
+	bufPtr  *[]byte
+	payload []byte
+	refs    atomic.Int32
+}
+
+var (
+	pooledRTPPool = sync.Pool{
+		New: func() any { return &pooledRTP{} },
+	}
+	rtpPayloadPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, 1500)
+			return &buf
+		},
+	}
+)
+
+func acquirePooledRTP(header rtp.Header, payload []byte, refs int32) *pooledRTP {
+	bufPtr := rtpPayloadPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < len(payload) {
+		buf = make([]byte, len(payload))
+	} else {
+		buf = buf[:len(payload)]
+	}
+	copy(buf, payload)
+	*bufPtr = buf
+
+	packet := pooledRTPPool.Get().(*pooledRTP)
+	packet.header = header
+	packet.header.Extension = false
+	packet.header.ExtensionProfile = 0
+	packet.header.Extensions = nil
+	packet.bufPtr = bufPtr
+	packet.payload = buf
+	packet.refs.Store(refs)
+	return packet
+}
+
+func (p *pooledRTP) release() {
+	if p.refs.Add(-1) != 0 {
+		return
+	}
+	if p.bufPtr != nil {
+		*p.bufPtr = (*p.bufPtr)[:0]
+		rtpPayloadPool.Put(p.bufPtr)
+		p.bufPtr = nil
+	}
+	p.payload = nil
+	p.header = rtp.Header{}
+	pooledRTPPool.Put(p)
+}
+
+type relayStopper struct {
+	done      chan struct{}
+	exited    chan struct{}
+	closeOnce sync.Once
+}
+
 type relayBinding struct {
 	id                    string
 	ssrc                  webrtc.SSRC
 	payloadType           webrtc.PayloadType
 	writeStream           webrtc.TrackLocalWriter
 	colorSpaceExtensionID uint8
+	colorProfile          uint16
+	colorExt              []rtp.Extension
+	queue                 chan *pooledRTP
+	stopper               *relayStopper
+	onDrop                func()
+}
+
+func (b *relayBinding) run() {
+	defer close(b.stopper.exited)
+	for {
+		select {
+		case <-b.stopper.done:
+			b.drain()
+			return
+		case pkt := <-b.queue:
+			b.writePacket(pkt)
+		}
+	}
+}
+
+func (b *relayBinding) drain() {
+	for {
+		select {
+		case pkt := <-b.queue:
+			pkt.release()
+		default:
+			return
+		}
+	}
+}
+
+func (b *relayBinding) writePacket(pkt *pooledRTP) {
+	defer pkt.release()
+	header := pkt.header
+	header.SSRC = uint32(b.ssrc)
+	header.PayloadType = uint8(b.payloadType)
+	if header.Marker && len(b.colorExt) != 0 {
+		header.Extension = true
+		header.ExtensionProfile = b.colorProfile
+		header.Extensions = b.colorExt
+	}
+	_, _ = b.writeStream.WriteRTP(&header, pkt.payload)
+}
+
+func (b *relayBinding) stop() {
+	b.stopper.closeOnce.Do(func() {
+		close(b.stopper.done)
+	})
+	<-b.stopper.exited
 }
 
 // relayTrack deliberately rebuilds outbound RTP headers per PeerConnection.
 // Incoming extension IDs are scoped to the publisher SDP and must never be
 // copied into a viewer SDP where the same URI may use a different ID.
 type relayTrack struct {
-	mu        sync.RWMutex
-	bindings  []relayBinding
-	codec     webrtc.RTPCodecCapability
-	id        string
-	streamID  string
-	colorData []byte
+	mu         sync.RWMutex
+	bindings   []relayBinding
+	activeList []*relayBinding
+	active     atomic.Pointer[[]*relayBinding]
+	closed     bool
+	codec      webrtc.RTPCodecCapability
+	id         string
+	streamID   string
+	colorData  []byte
+	onDrop     func()
 }
 
 func newRelayTrack(
@@ -54,10 +168,13 @@ func newRelayTrack(
 	streamID string,
 	rendition Rendition,
 ) *relayTrack {
-	return &relayTrack{
+	track := &relayTrack{
 		codec: codec, id: id, streamID: streamID,
 		colorData: colorSpaceExtensionData(rendition),
 	}
+	var empty []*relayBinding
+	track.active.Store(&empty)
+	return track
 }
 
 func (t *relayTrack) Bind(context webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
@@ -74,12 +191,45 @@ func (t *relayTrack) Bind(context webrtc.TrackLocalContext) (webrtc.RTPCodecPara
 				break
 			}
 		}
+		var colorProfile uint16
+		var colorExt []rtp.Extension
+		if colorSpaceExtensionID != 0 && len(t.colorData) != 0 {
+			var probe rtp.Header
+			if probe.SetExtension(colorSpaceExtensionID, t.colorData) == nil {
+				colorProfile = probe.ExtensionProfile
+				colorExt = probe.Extensions
+			}
+		}
+		queueSize := 128
+		if t.Kind() == webrtc.RTPCodecTypeAudio {
+			queueSize = 32
+		}
+		binding := &relayBinding{
+			id:                    context.ID(),
+			ssrc:                  context.SSRC(),
+			payloadType:           codec.PayloadType,
+			writeStream:           context.WriteStream(),
+			colorSpaceExtensionID: colorSpaceExtensionID,
+			colorProfile:          colorProfile,
+			colorExt:              colorExt,
+			queue:                 make(chan *pooledRTP, queueSize),
+			stopper: &relayStopper{
+				done:   make(chan struct{}),
+				exited: make(chan struct{}),
+			},
+			onDrop: t.onDrop,
+		}
 		t.mu.Lock()
-		t.bindings = append(t.bindings, relayBinding{
-			id: context.ID(), ssrc: context.SSRC(), payloadType: codec.PayloadType,
-			writeStream: context.WriteStream(), colorSpaceExtensionID: colorSpaceExtensionID,
-		})
+		if t.closed {
+			t.mu.Unlock()
+			return webrtc.RTPCodecParameters{}, errors.New("relay track is closed")
+		}
+		t.activeList = append(t.activeList, binding)
+		snapshot := make([]*relayBinding, len(t.activeList))
+		copy(snapshot, t.activeList)
+		t.active.Store(&snapshot)
 		t.mu.Unlock()
+		safego.Go("stream/relayWriter", binding.run)
 		return codec, nil
 	}
 	return webrtc.RTPCodecParameters{}, fmt.Errorf("%w: %s", webrtc.ErrUnsupportedCodec, t.codec.MimeType)
@@ -141,15 +291,51 @@ func codecFMTPParameter(fmtp, parameter, fallback string) string {
 
 func (t *relayTrack) Unbind(context webrtc.TrackLocalContext) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	var removed *relayBinding
+	for index := range t.activeList {
+		if t.activeList[index].id == context.ID() {
+			removed = t.activeList[index]
+			t.activeList[index] = t.activeList[len(t.activeList)-1]
+			t.activeList = t.activeList[:len(t.activeList)-1]
+			snapshot := make([]*relayBinding, len(t.activeList))
+			copy(snapshot, t.activeList)
+			t.active.Store(&snapshot)
+			t.mu.Unlock()
+			removed.stop()
+			return nil
+		}
+	}
 	for index := range t.bindings {
 		if t.bindings[index].id == context.ID() {
 			t.bindings[index] = t.bindings[len(t.bindings)-1]
 			t.bindings = t.bindings[:len(t.bindings)-1]
+			t.mu.Unlock()
 			return nil
 		}
 	}
+	if t.closed {
+		t.mu.Unlock()
+		return nil
+	}
+	t.mu.Unlock()
 	return webrtc.ErrUnbindFailed
+}
+
+func (t *relayTrack) Close() {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	t.closed = true
+	remaining := t.activeList
+	t.activeList = nil
+	var empty []*relayBinding
+	t.active.Store(&empty)
+	t.mu.Unlock()
+	for _, binding := range remaining {
+		binding.stop()
+	}
 }
 
 func (t *relayTrack) ID() string                       { return t.id }
@@ -159,6 +345,27 @@ func (t *relayTrack) Kind() webrtc.RTPCodecType        { return codecType(t.code
 func (t *relayTrack) Codec() webrtc.RTPCodecCapability { return t.codec }
 
 func (t *relayTrack) WriteRTP(packet *rtp.Packet) error {
+	if ptr := t.active.Load(); ptr != nil {
+		bindings := *ptr
+		if len(bindings) == 0 {
+			return nil
+		}
+		pooled := acquirePooledRTP(packet.Header, packet.Payload, int32(len(bindings)))
+		for _, binding := range bindings {
+			select {
+			case <-binding.stopper.done:
+				pooled.release()
+			case binding.queue <- pooled:
+			default:
+				pooled.release()
+				if binding.onDrop != nil {
+					binding.onDrop()
+				}
+			}
+		}
+		return nil
+	}
+
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	var result error
@@ -235,6 +442,7 @@ const (
 type keyframeGate struct {
 	last    time.Time
 	pending bool
+	timer   *time.Timer
 }
 
 func ingestCeilingKbps(kbps int) int {
@@ -291,6 +499,7 @@ type session struct {
 	iceRestartPending  bool
 	pendingCandidates  []ICECandidate
 	closeOnce          sync.Once
+	connectionStateMu  sync.Mutex
 	handshake          *mediahandshake.Deadline
 	recovery           *webrtcrecovery.Controller
 	recoveryActive     atomic.Bool
@@ -436,11 +645,17 @@ func (s *session) forwardTrack(remote *webrtc.TrackRemote, receiver *webrtc.RTPR
 		"stream-"+strconv.FormatInt(s.channelID, 10),
 		rendition,
 	)
+	if remote.Kind() == webrtc.RTPCodecTypeVideo {
+		local.onDrop = func() {
+			s.requestKeyFrame(key.renditionID)
+		}
+	}
 
 	if !s.room.addTrack(roomTrack{
 		key: key, track: local, codec: remote.Codec().RTPCodecCapability,
 		rendition: rendition,
 	}) {
+		local.Close()
 		s.manager.failSession(
 			s,
 			"duplicate stream media track",
@@ -455,8 +670,11 @@ func (s *session) forwardTrack(remote *webrtc.TrackRemote, receiver *webrtc.RTPR
 		// when a viewer connects or explicitly reports picture loss.
 		s.requestKeyFrame(key.renditionID)
 	}
-	s.room.synchronizeViewers()
+	safego.Go("stream/synchronizeViewers", func() {
+		s.room.synchronizeViewers()
+	})
 	defer func() {
+		local.Close()
 		if remote.Kind() == webrtc.RTPCodecTypeVideo {
 			s.mediaMu.Lock()
 			delete(s.videoSSRC, key.renditionID)
@@ -469,7 +687,9 @@ func (s *session) forwardTrack(remote *webrtc.TrackRemote, receiver *webrtc.RTPR
 					"selected stream rendition ended",
 				)
 			} else {
-				s.room.synchronizeViewers()
+				safego.Go("stream/synchronizeViewers", func() {
+					s.room.synchronizeViewers()
+				})
 			}
 		}
 	}()
@@ -616,10 +836,14 @@ func (s *session) synchronizeViewerTracks(force bool) error {
 					value.rendition.Codec, value.rendition.Profile, err,
 				)
 			}
+			safego.Go("stream/drainViewerRTCP", func() {
+				drainViewerRTCP(sender, s.room, value.key.renditionID)
+			})
+		} else {
+			safego.Go("stream/drainAudioRTCP", func() {
+				drainAudioRTCP(sender)
+			})
 		}
-		safego.Go("stream/drainViewerRTCP", func() {
-			drainViewerRTCP(sender, s.room, value.key.renditionID)
-		})
 	}
 
 	if !changed && !force && !s.negotiationPending && !s.iceRestartPending {
@@ -719,9 +943,7 @@ func (s *session) acceptAnswer(sdp string) error {
 	}
 
 	for _, candidate := range candidates {
-		if err := s.addICECandidate(candidate); err != nil {
-			return err
-		}
+		_ = s.addICECandidate(candidate)
 	}
 	if (pending || restartPending) && s.role == sessionViewer {
 		return s.synchronizeViewerTracks(false)
@@ -742,8 +964,10 @@ func (s *session) addICECandidate(candidate ICECandidate) error {
 	if s.closed.Load() {
 		return ErrSessionNotFound
 	}
-	if s.peer.RemoteDescription() == nil ||
-		s.peer.SignalingState() != webrtc.SignalingStateStable {
+	remote := s.peer.RemoteDescription()
+	if remote == nil ||
+		(s.peer.SignalingState() != webrtc.SignalingStateStable &&
+			!candidateMatchesRemoteDescription(remote.SDP, candidate.UsernameFragment)) {
 		if len(s.pendingCandidates) >= MaxPendingICECandidates {
 			return ErrTooManyICECandidates
 		}
@@ -754,7 +978,7 @@ func (s *session) addICECandidate(candidate ICECandidate) error {
 		return nil
 	}
 	if !candidateMatchesRemoteDescription(
-		s.peer.RemoteDescription().SDP,
+		remote.SDP,
 		candidate.UsernameFragment,
 	) {
 		return nil
@@ -795,6 +1019,15 @@ func (s *session) close() {
 		s.handshake.Stop()
 		s.recoveryActive.Store(false)
 		s.recovery.Stop()
+		s.keyframeMu.Lock()
+		for _, gate := range s.keyframeGates {
+			if gate.timer != nil {
+				gate.timer.Stop()
+				gate.timer = nil
+			}
+			gate.pending = false
+		}
+		s.keyframeMu.Unlock()
 		_ = s.peer.Close()
 	})
 }
@@ -802,6 +1035,11 @@ func (s *session) close() {
 func (s *session) handleConnectionState(
 	state webrtc.PeerConnectionState,
 ) {
+	s.connectionStateMu.Lock()
+	defer s.connectionStateMu.Unlock()
+	if s.closed.Load() || s.peer.ConnectionState() != state {
+		return
+	}
 	switch state {
 	case webrtc.PeerConnectionStateConnected:
 		s.handshake.Stop()
@@ -879,6 +1117,25 @@ func (s *session) restartICE() error {
 		s.negotiationMu.Unlock()
 		return ErrSessionNotFound
 	}
+	if s.peer.SignalingState() == webrtc.SignalingStateHaveLocalOffer &&
+		!s.offerStarted.IsZero() &&
+		time.Since(s.offerStarted) >= 3*time.Second {
+		if pending := s.peer.PendingLocalDescription(); pending != nil && pending.SDP != "" {
+			if err := s.peer.SetLocalDescription(webrtc.SessionDescription{
+				Type: webrtc.SDPTypeRollback,
+				SDP:  pending.SDP,
+			}); err != nil {
+				// Pion v4 does not permit SDPTypeRollback from HaveLocalOffer;
+				// re-transmit the pending local offer so lost offers/answers recover.
+				sdp := pending.SDP
+				s.offerStarted = time.Now()
+				s.handshake.Offer()
+				s.negotiationMu.Unlock()
+				s.sendOffer(sdp)
+				return nil
+			}
+		}
+	}
 	if s.peer.SignalingState() != webrtc.SignalingStateStable {
 		s.iceRestartPending = true
 		s.negotiationMu.Unlock()
@@ -909,7 +1166,7 @@ func (s *session) requestKeyFrame(renditionID string) {
 	if wait := s.keyframeInterval - time.Since(gate.last); wait > 0 {
 		if !gate.pending {
 			gate.pending = true
-			time.AfterFunc(wait, func() {
+			gate.timer = time.AfterFunc(wait, func() {
 				safego.Run("stream/flushKeyFrame", func() {
 					s.flushKeyFrame(renditionID)
 				})
@@ -983,6 +1240,15 @@ func (s *session) requestRecovery(action string) error {
 	default:
 		s.recoveryMu.Unlock()
 		return ErrRecoveryActionInvalid
+	}
+}
+
+func drainAudioRTCP(sender *webrtc.RTPSender) {
+	buffer := make([]byte, 1500)
+	for {
+		if _, _, err := sender.Read(buffer); err != nil {
+			return
+		}
 	}
 }
 

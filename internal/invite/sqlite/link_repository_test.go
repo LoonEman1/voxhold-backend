@@ -192,6 +192,8 @@ func openInviteTestDB(t *testing.T) *sql.DB {
 		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 		token_hash BLOB NOT NULL UNIQUE,
 		expires_at INTEGER NOT NULL,
+		user_agent TEXT NOT NULL DEFAULT '',
+		client_ip TEXT NOT NULL DEFAULT '',
 		created_at INTEGER NOT NULL DEFAULT (unixepoch())
 	);
 	CREATE TABLE servers (

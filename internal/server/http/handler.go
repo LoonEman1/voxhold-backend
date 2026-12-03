@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
+	"time"
 
 	"voxhold-backend/internal/account"
 	"voxhold-backend/internal/httpapi"
@@ -71,14 +73,27 @@ type Service interface {
 	Unban(ctx context.Context, serverID, requesterUserID, targetUserID int64) error
 }
 
+type PasswordAttemptProtector interface {
+	AllowLogin(r *http.Request, identity string) (bool, time.Duration)
+	RecordLoginFailure(r *http.Request, identity string)
+	RecordLoginSuccess(r *http.Request, identity string)
+}
+
 type Handler struct {
 	service        Service
 	verifyPassword func(ctx context.Context, userID int64, password string) error
+	loginProtector PasswordAttemptProtector
 }
 
 // WithPasswordVerifier requires the account password to delete the account.
 func (h *Handler) WithPasswordVerifier(verify func(ctx context.Context, userID int64, password string) error) *Handler {
 	h.verifyPassword = verify
+	return h
+}
+
+// WithLoginProtector enforces login-style brute-force lockouts on password-protected deletion.
+func (h *Handler) WithLoginProtector(protector PasswordAttemptProtector) *Handler {
+	h.loginProtector = protector
 	return h
 }
 
@@ -266,14 +281,27 @@ func (h *Handler) deleteAccount(
 		if !httpapi.DecodeJSON(w, r, &request) {
 			return
 		}
+		identity := "password-change:" + strconv.FormatInt(userID, 10)
+		if h.loginProtector != nil {
+			if allowed, _ := h.loginProtector.AllowLogin(r, identity); !allowed {
+				httpapi.WriteError(w, http.StatusTooManyRequests, "too many attempts; try again later")
+				return
+			}
+		}
 		if err := h.verifyPassword(r.Context(), userID, request.Password); err != nil {
 			if errors.Is(err, account.ErrWrongCurrentPassword) {
+				if h.loginProtector != nil {
+					h.loginProtector.RecordLoginFailure(r, identity)
+				}
 				httpapi.WriteError(w, http.StatusForbidden, "password is incorrect")
 				return
 			}
 			log.Printf("verify password for account deletion: %v", err)
 			httpapi.WriteError(w, http.StatusInternalServerError, "internal server error")
 			return
+		}
+		if h.loginProtector != nil {
+			h.loginProtector.RecordLoginSuccess(r, identity)
 		}
 	}
 
